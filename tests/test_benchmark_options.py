@@ -21,6 +21,22 @@ def test_prefix_combinations(monkeypatch, options, ratio, warmup):
     assert args.prefix_test is warmup
     assert args.prefix_num == args.repeat == args.seed == 1
     assert args.request_rate == 0
+    assert args.workers == 0 and not args.debug
+
+
+@pytest.mark.parametrize("options", [
+    ["--workers", "-1"],
+    ["--workers", "5"],
+    ["--workers", "2", "--debug"],
+])
+def test_invalid_worker_counts(monkeypatch, options):
+    monkeypatch.setattr(sys, "argv", [
+        "aisbench_test.py", "--base_url", "http://localhost:8000", "--input_len", "1024",
+        "--output_len", "32", "--data_num", "8", "--concurrency", "4", *options,
+    ])
+    with pytest.raises(SystemExit) as exc:
+        bench.parse_args()
+    assert exc.value.code == 2
 
 
 def test_warmup_requires_positive_share(monkeypatch, capsys):

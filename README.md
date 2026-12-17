@@ -47,7 +47,7 @@ python3 aisbench_test.py --prepare_only \
 | 部署方式 | 推理入口 | `POD_INFO` |
 | --- | --- | --- |
 | 直连 | 填 `HOST_IP`、`HOST_PORT`，或填完整的 `URL`，后者优先 | 保持 `[]`，从同一入口读取指标 |
-| PD 分离 | `URL` 填网关地址，预热和正式请求都走网关 | 填各 Prefill 节点的地址列表，不加 `/metrics`。若网关已汇总这些指标，可留空 |
+| PD 分离 | `URL` 填网关地址，正式请求始终走网关 | `POD_INFO` 填各 Prefill 服务地址，不加 `/metrics`。默认通过网关预热，需要逐个 P 预热时选 `direct` |
 
 在线时缺少模型名或分词器路径，脚本会查询 `/v1/models`。若网关不支持该接口，请同时填写 `MODEL_NAME` 和 `MODEL_PATH`。需要鉴权时可设置环境变量 `AISBENCH_API_KEY`，独立的 Prefill 指标地址不会收到该密钥。
 
@@ -60,7 +60,7 @@ python3 aisbench_test.py \
   --performance_test default_perf
 ```
 
-确认终端显示 `FAIL=0` 且 `FINISH=4`（部分版本显示 `FIN=4`），并在终端打印的 `Logs` 和 `Results` 目录下分别找到 `aisbench.log` 和 `math_prompts.csv`。这一步统计整轮性能，不测试前缀命中率。
+确认 4 个请求都成功，检查 `concurrency.json` 中的 `successful_requests` 和 `total_requests` 均为 4。终端打印的 `Logs` 和 `Results` 目录下应分别有 `aisbench.log` 和 `math_prompts.csv`。这一步统计整轮性能，不测试前缀命中率。
 
 ## 典型压测场景
 
@@ -105,6 +105,20 @@ python3 aisbench_test.py \
 | 8 | H | 题 8 |
 | 9 | A | 题 9 |
 | 10 | B | 题 10 |
+
+### 长输入、高并发和多个 Prefill 服务
+
+如果每个 P 都能独立处理 `/v1/completions`，在 [config.py](./config.py) 填好 `POD_INFO` 后，可用下列命令让每个 P 都预热同一条前缀。正式压测通过网关发送 1,184 道题，目标总并发为 296。
+
+```bash
+python3 aisbench_test.py \
+  --input_len 131072 --output_len 1024 --data_num 1184 \
+  --seed 1024 --concurrency 296 --request_rate 0 --workers 8 \
+  --dataset_type prefix_cache --repeat_rate '100%' --prefix_num 1 \
+  --prefix_test --prefix_warmup_mode direct
+```
+
+若 AISBench 分配了 8 个发压进程，每个进程承担 37 并发。请在每轮 `concurrency.json` 中确认 `per_worker_concurrency` 和实测的 `peak_concurrency`。若 P 只能通过网关调用，省略 `--prefix_warmup_mode direct` 并保持配置为 `gateway`。
 
 ### 部分前缀，比较不同并发
 
@@ -153,9 +167,15 @@ done
 
 ### DP 和 PD 预热
 
-- **直连** 从入口 `/metrics` 识别 DP rank，在每个 rank 上逐个预热各前缀。未识别到 rank 时使用 rank 0。
-- **独立 Prefill 指标地址** 默认通过网关为每个前缀预热一次。路由由网关决定，无法保证每个节点都有这段缓存。
-- **显式指定 `--dp N`** 对 rank 0 到 N−1 各预热一遍，需要入口支持 `X-data-parallel-rank`。例如 8 个前缀、DP 2 共发送 16 次预热。
+| 场景 | 预热方式 | 1 个前缀、4 个 P、每个 P 有 2 个 rank 时 |
+| --- | --- | --- |
+| `gateway`，配置了独立的 `POD_INFO` | 默认每个前缀向网关发送一次，由网关路由 | 1 次，无法保证覆盖所有 P |
+| `direct`，配置了 `POD_INFO` | 每个 P 的每个已识别 rank 都预热全部前缀 | 8 次，8 个前缀时共 64 次 |
+
+- **直连单服务** 将 `POD_INFO` 留空，脚本从推理入口的 `/metrics` 识别 rank，在各 rank 上预热。
+- **逐个 P 预热** 设置 `PREFIX_WARMUP_MODE = "direct"` 或传入 `--prefix_warmup_mode direct`。默认复用 `POD_INFO`。若推理端口与指标端口不同，按相同顺序填写等长的 `PREFILL_WARMUP_URLS`。独立 P 需要鉴权时设置 `AISBENCH_PREFILL_API_KEY`，网关的密钥不会转发给它们。
+- **DP 数量** 逐个 P 从指标识别 rank，识别不到时提示并预热 rank 0。可用 `--dp N` 强制每个目标预热 rank 0 到 N−1，需要目标支持 `X-data-parallel-rank`。网关模式下 `--dp` 仅指定网关请求的 rank，无法指定物理 P。
+- **完成条件** 最多 8 个 P 并行，同一 P 内串行。脚本会检查每条预热响应的 `usage.prompt_tokens`，任一失败就停止，不会悄悄改走网关。预热成功只说明目标返回了正确长度，实际缓存效果要查看各 P 的命中率。
 
 ### 多轮和跨次复用
 
@@ -175,6 +195,8 @@ done
 | `--output_len` | 整数 | 在线必填 | 目标输出 token 数，设置相同的最小和最大输出长度并启用 `ignore_eos` |
 | `--data_num` | 整数 | 必填 | 每轮总题数 |
 | `--concurrency` | 整数 | 在线必填 | 同时进行的最大请求数 |
+| `--workers` | 整数 | `0` | API 发压进程数。0 沿用 AISBench 的分配策略，正整数不能超过并发数 |
+| `--debug` | 开关 | 关闭 | 使用 AISBench 单进程调试模式，与 `--workers` 大于 1 互斥 |
 | `--seed` | 整数 | `1` | 采样和请求使用的随机种子 |
 | `--request_rate` | 数值 | `0` | 0 按并发上限发送，正数指定每秒请求数 |
 | `--repeat` | 整数 | `1` | 同一批题的测试轮数，每轮单独保存结果 |
@@ -189,7 +211,8 @@ done
 | `--repeat_rate` | 字符串 | `0` | 目标共享比例，支持 `0.75` 或 `75%`，范围 0 到 100% |
 | `--prefix_num` | 整数 | `1` | 前缀组数，不超过总题数。多组要求至少一个完整共享 KV 块 |
 | `--prefix_test` / `--no-prefix_test` | 开关 | 关闭 | 开启预热和指标采集，需 `prefix_cache` 且共享比例大于 0 |
-| `--dp` | 整数 | 自动 | 手动指定预热的 DP rank 数 |
+| `--prefix_warmup_mode` | 字符串 | `gateway` | 覆盖 `PREFIX_WARMUP_MODE`，可选 `gateway` 或 `direct`，仅配合 `--prefix_test` 生效 |
+| `--dp` | 整数 | 自动 | 手动指定每个预热目标的 DP rank 数 |
 | `--block_size` | 整数 | 自动，回退到 `128` | 从 `/metrics` 读取 KV 块大小，离线或取不到时使用回退值 |
 
 ### 服务和路径
@@ -218,12 +241,21 @@ done
 | `<结果目录>/<运行目录>/aisbench_config.py`、`dataset-path.txt` | 本次 AISBench 配置和复用的数据集位置 |
 | `<日志目录>/<运行目录>/round-1/aisbench.log` | 本轮进度、报错和性能摘要 |
 | `<结果目录>/<运行目录>/round-1/<时间戳>/performances/vllm-math/math_prompts.csv` | 吞吐、延迟和分位数等指标 |
-| `<结果目录>/<运行目录>/round-1/prefix-metrics.json` | 启用预热且计数有效时生成，包含查询量、命中量和命中率 |
+| `<结果目录>/<运行目录>/round-1/concurrency.json` | 并发目标、实际峰值、达到目标的次数、稳态时长、成功请求数及各进程的并发分配 |
+| `<结果目录>/<运行目录>/round-1/prefix-metrics.json` | 启用预热时生成。顶层为按查询量加权的总命中率，`by_endpoint` 保存每个 P 的计数、命中率或错误 |
 | `<结果目录>/<运行目录>/round-1/metrics-before.prom`、`metrics-after.prom` | 启用预热时保存的轮前和轮后指标快照 |
 
-终端原位刷新 `POST / RECV / FAIL / FINISH`。日志每 10 秒最多记录一条有变化的进度，结束时写入最终计数。
+非调试模式从 AISBench 的 `status_tmp` 读取进度，终端原位刷新 `POST / RECV / FAIL / FINISH`，日志定期记录快照。很短的任务可能在首次采样前结束。AISBench 的原生推理日志保存在每轮时间戳目录的 `logs/infer/` 下，路径也会写入 `aisbench.log`。
 
 ## 常见问题
+
+**请求都成功了，为什么仍然出现 `Can not find a stable stage`？**
+
+`stable_stage` 以请求开始事件第二次达到目标并发为稳态起点，最后一次处于目标并发的事件为终点。只达到一次也无法确定起点。脚本在 AISBench 计算稳态之前读取相同的请求时间戳，因此即使稳态计算失败，仍可检查 `concurrency.json`。
+
+1. 先看 `peak_concurrency`、`target_reaches` 和 `stable_duration_s`。例如目标 296、峰值 198 时，先检查题数、请求速率、客户端 CPU 和网络。进度中的 `POST - FIN` 只能粗估在途请求。
+2. 长输入场景可以逐步增加 `--workers`。在本项目适配的 AISBench 3.1 版本中，默认每 500 并发分配一个发压进程，296 并发默认只分到一个。显式指定时仅调整本次任务进程内的设置，不写入 AISBench 安装目录。不同版本和 CPU 限制可能影响分配，请核对 `allocated_workers` 和 `per_worker_concurrency`。
+3. 只需整轮统计时，选择 `--performance_test default_perf`。若当前 AISBench 版本无法提供时间戳或进程分配信息，相关结果会标为 `null` 并提示原因。
 
 **离线检查成功，在线却找不到 AISBench 或分词器？**
 
@@ -231,7 +263,7 @@ done
 
 **能推理，但没有命中率或 `/metrics` 返回 404？**
 
-先确认使用了 `--dataset_type prefix_cache --repeat_rate 75% --prefix_test` 这样的组合，并检查服务已启用前缀缓存。若网关不提供指标，请在 `POD_INFO` 填写 Prefill 地址。检查两份快照中的 `vllm:prefix_cache_queries_total` 和 `vllm:prefix_cache_hits_total`。计数缺失、消失或回退时脚本会提示原因。查询增量为 0 时，报告中的 `hit_rate` 为 `null`。
+先确认使用了 `--dataset_type prefix_cache --repeat_rate 75% --prefix_test` 这样的组合，并检查服务已启用前缀缓存。若网关不提供指标，请在 `POD_INFO` 填写 Prefill 地址。检查两份快照中的 `vllm:prefix_cache_queries_total` 和 `vllm:prefix_cache_hits_total`。任一端点计数缺失、标签变化或计数回退时，汇总值为 `null`，其余 P 的结果仍可在 `by_endpoint` 中查看。查询增量为 0 时，`hit_rate` 为 `null`。
 
 **为什么报 `Only ... distinct questions fit`？**
 

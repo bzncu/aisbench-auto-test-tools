@@ -3,6 +3,7 @@
 
 import argparse
 from collections import defaultdict, deque
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from fractions import Fraction
 from functools import lru_cache
@@ -23,6 +24,7 @@ from urllib.parse import urlsplit
 from urllib.request import ProxyHandler, Request, build_opener
 
 import config
+from tools.benchmark_runtime import finish_round, monitor_output
 from tools.tokenizer_utils import add_tokenizer_argument
 
 
@@ -34,18 +36,22 @@ METRIC = re.compile(
     r'^vllm:(prefix_cache_(?:queries|hits))_total(?:\{([^}]*)\})?\s+([\d.eE+-]+)',
     re.MULTILINE,
 )
-ENGINE = re.compile(r'(?:^|,)engine="(\d+)"')
+ENGINE = re.compile(r'(?:^|,)\s*engine="(\d+)"')
+ENGINE_METRICS = re.compile(
+    r'^vllm:(?:prefix_cache_(?:queries|hits)_total|cache_config_info|num_requests_running)\{([^}]*)\}',
+    re.MULTILINE,
+)
 BLOCK = re.compile(r'^vllm:cache_config_info\{[^}]*\bblock_size="(\d+)"', re.MULTILINE)
 ANSI_ESCAPE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
-AISBENCH_PROGRESS = re.compile(r"^Progress:\s*\d+%\|[^|]*\|\s*\d+/\d+\s*\[[^\]]*\]")
+AISBENCH_PROGRESS = re.compile(r"^(?:Progress|Monitoring tasks progress):\s*\d+%\|[^|]*\|\s*\d+/\d+\s*\[[^\]]*\]")
 AISBENCH_STATUS = re.compile(
     r"^POST=\d+ \([^)]*\)\s+RECV=\d+ \([^)]*\)\s+FAIL=\d+ \([^)]*\)\s+"
     r"FIN(?:ISH)?=\d+ \([^)]*\)"
 )
 HTTP = build_opener(ProxyHandler({}))
 PERFORMANCE_CALCULATORS = {
-    "stable_stage": "StablePerfMetricCalculator",
-    "default_perf": "DefaultPerfMetricCalculator",
+    "stable_stage": "MathStablePerfMetricCalculator",
+    "default_perf": "MathDefaultPerfMetricCalculator",
 }
 
 
@@ -73,6 +79,10 @@ def parse_args():
     parser.add_argument("--data_num", type=int, required=True, help="Total questions per round (required).")
     parser.add_argument("--seed", type=int, default=1, help="Sampling and request seed (default: %(default)s).")
     parser.add_argument("--concurrency", type=int, help="Maximum concurrent requests. Required for online tests.")
+    parser.add_argument("--workers", type=int, default=0,
+                        help="API load generator processes. 0 uses AISBench's policy (default: %(default)s).")
+    parser.add_argument("--debug", action="store_true",
+                        help="Use AISBench single-process debug mode (default: %(default)s).")
     parser.add_argument("--request_rate", type=float, default=0,
                         help="Requests per second. 0 uses the concurrency limit (default: %(default)s).")
     parser.add_argument("--dataset_type", choices=("normal", "prefix_cache"), default="normal",
@@ -88,6 +98,9 @@ def parse_args():
                         help="Rounds reusing the dataset without clearing server caches (default: %(default)s).")
     parser.add_argument("--dp", type=int,
                         help="Warm each prefix on this many DP ranks (default: detect ranks or use gateway routing).")
+    parser.add_argument("--prefix_warmup_mode", choices=("gateway", "direct"),
+                        default=getattr(config, "PREFIX_WARMUP_MODE", "gateway"),
+                        help="Warm via the gateway or on every Prefill endpoint (default: %(default)s).")
     parser.add_argument("--block_size", type=int,
                         help=f"KV block size in tokens (default: discover via /metrics, fallback {FALLBACK_BLOCK_SIZE}).")
     parser.add_argument("--base_url", default=os.environ.get("AISBENCH_BASE_URL") or service_url(),
@@ -139,6 +152,12 @@ def parse_args():
             parser.error(f"--{name} must be positive")
     if args.request_rate < 0 or not math.isfinite(args.request_rate):
         parser.error("--request_rate must be a finite non-negative number")
+    if args.workers < 0 or (args.concurrency is not None and args.workers > args.concurrency):
+        parser.error("--workers must be between 0 and --concurrency")
+    if args.debug and args.workers > 1:
+        parser.error("--debug runs a single process and cannot be used with --workers greater than 1")
+    if args.prefix_warmup_mode not in ("gateway", "direct"):
+        parser.error('PREFIX_WARMUP_MODE must be "gateway" or "direct"')
     if args.prefix_num > args.data_num:
         parser.error("--prefix_num must not exceed --data_num")
     if args.dataset_type == "normal" and (args.ratio or args.prefix_test or args.prefix_num != 1):
@@ -148,9 +167,11 @@ def parse_args():
     return args
 
 
-def request(base_url, path, payload=None, rank=None, timeout=15, *, use_api_key=True):
+def request(base_url, path, payload=None, rank=None, timeout=15, *, use_api_key=True, prefill=False):
     headers = {"Content-Type": "application/json"}
-    if use_api_key and (key := os.environ.get("AISBENCH_API_KEY", config.API_KEY)):
+    key = (os.environ.get("AISBENCH_PREFILL_API_KEY") if prefill
+           else os.environ.get("AISBENCH_API_KEY", config.API_KEY))
+    if use_api_key and key:
         headers["Authorization"] = f"Bearer {key}"
     if rank is not None:
         headers["X-data-parallel-rank"] = str(rank)
@@ -167,22 +188,65 @@ def read_metrics(base_url, *, use_api_key=True):
         return ""
 
 
+def endpoint_url(entry):
+    endpoint = entry.strip().rstrip("/")
+    if "://" not in endpoint:
+        endpoint = f"http://{endpoint}"
+    url = urlsplit(endpoint)
+    if (url.scheme not in ("http", "https") or not url.hostname or url.port == 0
+            or url.username is not None or url.query or url.fragment):
+        raise ValueError("Invalid Prefill endpoint. Use host:port or an HTTP(S) base URL.")
+    return endpoint
+
+
 def prefix_metrics_endpoints(base_url):
-    urls = []
-    for entry in config.POD_INFO:
-        endpoint = entry.strip().rstrip("/")
-        if endpoint and not endpoint.startswith(("http://", "https://")):
-            endpoint = f"http://{endpoint}"
-        if endpoint:
-            urls.append(endpoint)
+    urls = [endpoint_url(entry) for entry in config.POD_INFO if entry.strip()]
     return list(dict.fromkeys(urls)) or [base_url]
 
 
 def read_prefix_metrics(base_url, endpoints):
-    return {url: read_metrics(url, use_api_key=(url == base_url)) for url in endpoints}
+    def read(url):
+        return read_metrics(url, use_api_key=(url == base_url))
+
+    if len(endpoints) == 1:
+        return {endpoints[0]: read(endpoints[0])}
+    with ThreadPoolExecutor(max_workers=min(8, len(endpoints))) as executor:
+        return dict(zip(endpoints, executor.map(read, endpoints)))
 
 
-def warm_prefixes(base_url, model, warmups, ranks):
+def warmup_plan(args, base_url, endpoints, metrics):
+    direct = args.prefix_warmup_mode == "direct"
+    targets = endpoints if direct else [base_url]
+    overrides = getattr(config, "PREFILL_WARMUP_URLS", [])
+    if direct and overrides:
+        if len(overrides) != len(endpoints) or len(config.POD_INFO) != len(endpoints):
+            raise ValueError("PREFILL_WARMUP_URLS must match POD_INFO one-to-one, in the same order")
+        targets = [endpoint_url(url) for url in overrides]
+    targets = [url.removesuffix("/v1") for url in targets]
+    if len(set(targets)) != len(targets):
+        raise ValueError("Each Prefill service needs a distinct warmup URL")
+
+    plan = []
+    for target, endpoint in zip(targets, endpoints):
+        if args.dp:
+            ranks = list(range(args.dp))
+        elif not direct and endpoints != [base_url]:
+            ranks = [None]
+        else:
+            ranks = sorted({
+                int(match.group(1))
+                for labels in ENGINE_METRICS.findall(metrics.get(endpoint, ""))
+                if (match := ENGINE.search(labels))
+            })
+            if not ranks:
+                print(f"No DP ranks found at {endpoint}/metrics. Warming rank 0 only. "
+                      "Set --dp for multiple ranks.", flush=True)
+                ranks = [0]
+        plan.append((target, ranks))
+    return plan
+
+
+def warm_prefixes(base_url, model, warmups, ranks, *, prefill=False):
     path = "/v1/completions"
     target = f"{base_url}{path}"
     route = "with gateway routing" if ranks == [None] else f"on DP ranks {ranks}"
@@ -196,16 +260,30 @@ def warm_prefixes(base_url, model, warmups, ranks):
                         temperature=0, add_special_tokens=False, stream=False)
             start = monotonic()
             try:
-                result = json.loads(request(base_url, path, body, rank=rank, timeout=WARMUP_TIMEOUT))
+                result = json.loads(request(base_url, path, body, rank=rank, timeout=WARMUP_TIMEOUT,
+                                            prefill=prefill))
             except (OSError, ValueError) as error:
+                hint = (" Check PREFILL_WARMUP_URLS or use --prefix_warmup_mode gateway "
+                        "if Prefill does not support standalone completions." if prefill else "")
                 raise RuntimeError(
                     f"{label} failed after {monotonic() - start:.1f}s "
-                    f"(socket timeout {WARMUP_TIMEOUT}s): {error}. Benchmark did not start."
+                    f"(socket timeout {WARMUP_TIMEOUT}s): {error}. Benchmark did not start.{hint}"
                 ) from error
-            actual = result.get("usage", {}).get("prompt_tokens")
+            usage = result.get("usage") if isinstance(result, dict) else None
+            actual = usage.get("prompt_tokens") if isinstance(usage, dict) else None
             if actual != len(tokens):
                 raise ValueError(f"{label} returned usage.prompt_tokens={actual}")
             print(f"{label} completed in {monotonic() - start:.1f}s", flush=True)
+
+
+def run_warmups(base_url, model, warmups, plan):
+    # Keep requests serial within each Prefill service, with parallelism only across services.
+    def warm_service(item):
+        target, ranks = item
+        warm_prefixes(target, model, warmups, ranks, prefill=target != base_url)
+
+    with ThreadPoolExecutor(max_workers=min(8, len(plan))) as executor:
+        list(executor.map(warm_service, plan))
 
 
 def mix_sources(rows, rng):
@@ -371,7 +449,7 @@ from ais_bench.benchmark.datasets import CustomDataset
 from ais_bench.benchmark.openicl.icl_prompt_template import PromptTemplate
 from ais_bench.benchmark.openicl.icl_retriever import ZeroRetriever
 from ais_bench.benchmark.openicl.icl_inferencer import GenInferencer
-from ais_bench.benchmark.calculators import {calculator}
+from aisbench_metrics import {calculator}
 from ais_bench.benchmark.summarizers import DefaultPerfSummarizer
 
 datasets = [dict(
@@ -409,37 +487,60 @@ summarizer = dict(
 """, encoding="utf-8")
 
 
-def save_prefix_metrics(run, before, after):
+def prefix_delta(before, after):
     def counters(text):
         return {(metric, labels): int(float(value)) for metric, labels, value in METRIC.findall(text)}
+
+    previous, current = counters(before), counters(after)
+    if {metric for metric, _ in previous} != {"prefix_cache_queries", "prefix_cache_hits"}:
+        raise ValueError("missing prefix counters")
+    if previous.keys() != current.keys():
+        raise ValueError("prefix counters or labels changed")
+    deltas = defaultdict(int)
+    for key, value in current.items():
+        delta = value - previous[key]
+        if delta < 0:
+            raise ValueError("prefix counters reset")
+        deltas[key[0]] += delta
+    return deltas["prefix_cache_queries"], deltas["prefix_cache_hits"]
+
+
+def save_prefix_metrics(run, before, after, log=None):
+    def report_line(line):
+        print(line, flush=True)
+        if log:
+            print(line, file=log, flush=True)
+
+    def stats(queries, hits):
+        return {"queried_tokens": queries, "cached_tokens": hits, "hit_rate": hits / queries if queries else None}
 
     for phase, snapshot in (("before", before), ("after", after)):
         text = "\n".join(f"# Metrics from {url}/metrics\n{body}" for url, body in snapshot.items())
         (run / f"metrics-{phase}.prom").write_text(text, encoding="utf-8")
 
-    deltas = defaultdict(int)
-    required = {"prefix_cache_queries", "prefix_cache_hits"}
+    details = {}
+    total_queries = total_hits = 0
+    complete = True
     for url, body in before.items():
-        previous = counters(body)
-        current = counters(after.get(url, ""))
-        if any({name for name, _ in snapshot} != required for snapshot in (previous, current)):
-            print(f"Prefix cache hit rate unavailable: missing counters from {url}/metrics", flush=True)
-            return
-        if previous.keys() - current.keys():
-            print(f"Prefix cache hit rate unavailable: counters disappeared from {url}/metrics", flush=True)
-            return
-        for key, value in current.items():
-            delta = value - previous.get(key, 0)
-            if delta < 0:
-                print(f"Prefix cache hit rate unavailable: counters reset at {url}/metrics", flush=True)
-                return
-            deltas[key[0]] += delta
-    queries, hits = (deltas[f"prefix_cache_{name}"] for name in ("queries", "hits"))
-    report = {"queried_tokens": queries, "cached_tokens": hits, "hit_rate": hits / queries if queries else None,
-              "metrics_endpoints": list(before)}
+        try:
+            queries, hits = prefix_delta(body, after.get(url, ""))
+        except (ValueError, OverflowError) as error:
+            complete = False
+            details[url] = dict(stats(None, None), error=str(error))
+            report_line(f"Prefix cache [{url}] unavailable: {error}")
+            continue
+        details[url] = stats(queries, hits)
+        total_queries += queries
+        total_hits += hits
+        rate = f"{hits / queries:.2%}" if queries else "no queries"
+        report_line(f"Prefix cache [{url}]: {hits}/{queries} tokens ({rate})")
+    report = stats(total_queries, total_hits) if complete else stats(None, None)
+    report.update(metrics_endpoints=list(before), by_endpoint=details)
     (run / "prefix-metrics.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-    if queries:
-        print(f"Prefix cache: {hits}/{queries} tokens ({hits / queries:.2%})", flush=True)
+    if not complete:
+        report_line("Prefix cache total unavailable: incomplete endpoint counters")
+    elif total_queries:
+        report_line(f"Prefix cache: {total_hits}/{total_queries} tokens ({total_hits / total_queries:.2%})")
 
 
 def relay_aisbench_output(lines, log):
@@ -515,30 +616,18 @@ def main():
     if base_url.endswith("/v1"):
         base_url = base_url[:-3]
     endpoints = prefix_metrics_endpoints(base_url)
-    separate_metrics = endpoints != [base_url]
-    metrics = ""
+    metrics = {}
     discover_block = args.block_size is None
-    discover_ranks = args.prefix_test and args.dp is None
-    if not (args.prepare_only or separate_metrics) and (discover_block or discover_ranks):
-        metrics = read_metrics(base_url)
-    block_metrics = metrics
-    if separate_metrics and not args.prepare_only and discover_block:
-        block_metrics = "\n".join(read_prefix_metrics(base_url, endpoints).values())
-    blocks = {int(block) for block in BLOCK.findall(block_metrics)}
+    discover_ranks = (args.prefix_test and args.dp is None
+                      and (args.prefix_warmup_mode == "direct" or endpoints == [base_url]))
+    if not args.prepare_only and (discover_block or discover_ranks):
+        metrics = read_prefix_metrics(base_url, endpoints)
+    blocks = {int(block) for body in metrics.values() for block in BLOCK.findall(body)}
     if not args.block_size and len(blocks) > 1:
         raise ValueError(f"Several KV block sizes found in /metrics: {sorted(blocks)}; specify --block_size")
     block_size = args.block_size or next(iter(blocks), FALLBACK_BLOCK_SIZE)
-    engines = {
-        int(match.group(1))
-        for _, labels, _ in METRIC.findall(metrics)
-        if (match := ENGINE.search(labels))
-    }
-    if args.dp:
-        ranks = list(range(args.dp))
-    elif separate_metrics:
-        ranks = [None]
-    else:
-        ranks = sorted(engines or {0})
+    if args.prefix_test and not args.prepare_only:
+        plan = warmup_plan(args, base_url, endpoints, metrics)
     model = args.model
     tokenizer_path = args.tokenizer_path
     if not args.prepare_only and (not model or not tokenizer_path):
@@ -579,7 +668,8 @@ def main():
     if args.prefix_test:
         print(f"Prefix metrics endpoints: {', '.join(endpoints)}", flush=True)
         warmups = json.loads((dataset / "warmup.json").read_text(encoding="utf-8"))
-        warm_prefixes(base_url, model, warmups, ranks)
+        print(f"Warmup mode: {args.prefix_warmup_mode}, targets: {plan}", flush=True)
+        run_warmups(base_url, model, warmups, plan)
     for repeat in range(1, args.repeat + 1):
         result_dir = run / f"round-{repeat}"
         result_dir.mkdir()
@@ -587,15 +677,26 @@ def main():
         log_dir.mkdir(exist_ok=True)
         before = read_prefix_metrics(base_url, endpoints) if args.prefix_test else {}
         command = [*command_prefix, str(run_config), "--mode", "perf", "--work-dir", str(result_dir),
-                   "--num-warmups", "0", "--debug"]
+                   "--num-warmups", "0"]
+        if args.debug:
+            command.append("--debug")
+        env["AISBENCH_AUTO_WORKERS"] = str(args.workers if not args.debug else 0)
+        env["AISBENCH_AUTO_SUMMARY"] = str(result_dir / "concurrency.json")
         with (log_dir / "aisbench.log").open("w", encoding="utf-8") as log:
+            workers = 1 if args.debug else args.workers or "auto"
+            settings = f"Target concurrency: {args.concurrency}, workers: {workers}, debug: {args.debug}"
+            print(settings, flush=True)
+            print(settings, file=log, flush=True)
             with subprocess.Popen(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                   text=True, errors="replace") as child:
-                relay_aisbench_output(child.stdout, log)
-                if child.wait():
-                    raise RuntimeError(f"AISBench failed. See {log.name}")
-        if args.prefix_test:
-            save_prefix_metrics(result_dir, before, read_prefix_metrics(base_url, endpoints))
+                lines = child.stdout if args.debug else monitor_output(child.stdout, result_dir)
+                relay_aisbench_output(lines, log)
+                returncode = child.wait()
+            if args.prefix_test:
+                save_prefix_metrics(result_dir, before, read_prefix_metrics(base_url, endpoints), log)
+            finish_round(result_dir, args, log, returncode)
+            if returncode:
+                raise RuntimeError(f"AISBench exited with code {returncode}. See {log.name}")
 
 
 if __name__ == "__main__":
