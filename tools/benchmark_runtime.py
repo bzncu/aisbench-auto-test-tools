@@ -109,6 +109,42 @@ def monitor_output(stdout, folder):
 WORKER_SPLIT = re.compile(r"per worker concurrency:\s*\[([0-9, ]+)\]")
 
 
+def save_throughput(folder, npu_num, log):
+    reports = list(folder.glob("*/performances/*/math_prompts.json"))
+    if (folder / "stable_stage.json").is_file():
+        reports.append(folder / "stable_stage.json")
+    stages = {}
+    metrics = (("Output Token Throughput", "output"), ("Total Token Throughput", "total"))
+    for path in reports:
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict) or any(not isinstance(data.get(k, {}), dict) for k, _ in metrics):
+                raise ValueError("expected throughput metrics grouped by stage")
+        except (OSError, ValueError) as error:
+            message = f"Warning: skipping throughput report {path}: {error}"
+            print(message, flush=True)
+            print(message, file=log, flush=True)
+            continue
+        for metric, label in metrics:
+            for stage, value in data.get(metric, {}).items():
+                try:
+                    rate = float(str(value).split()[0])
+                except (ValueError, IndexError):
+                    continue
+                if math.isfinite(rate):
+                    scores = stages.setdefault(stage, {})
+                    scores[label + "_tokens_per_s"] = rate
+                    scores[label + "_tokens_per_s_per_npu"] = rate / npu_num
+    if stages:
+        (folder / "throughput.json").write_text(
+            json.dumps(dict(npu_num=npu_num, stages=stages), indent=2) + "\n", encoding="utf-8")
+        for stage, scores in stages.items():
+            if "output_tokens_per_s_per_npu" in scores:
+                line = f"{stage} output per NPU: {scores['output_tokens_per_s_per_npu']:.4f} tokens/s"
+                print(line, flush=True)
+                print(line, file=log)
+
+
 def finish_round(folder, args, log, returncode):
     """Keep the original AISBench result and diagnostics even when scoring failed."""
     def emit(message):

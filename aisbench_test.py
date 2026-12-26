@@ -2,17 +2,14 @@
 """Run AISBench with reproducible, varied math prompts of exact token lengths."""
 
 import argparse
-from collections import defaultdict, deque
+from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from fractions import Fraction
-from functools import lru_cache
-import hashlib
 import json
 import math
 import os
 from pathlib import Path
-import random
 import re
 import shutil
 import subprocess
@@ -24,11 +21,12 @@ from urllib.parse import urlsplit
 from urllib.request import ProxyHandler, Request, build_opener
 
 import config
-from tools.benchmark_runtime import finish_round, monitor_output
+from tools.benchmark_data import get_dataset
+from tools.benchmark_options import add_options, traffic_config, validate_options
+from tools.benchmark_runtime import finish_round, monitor_output, save_throughput
 from tools.tokenizer_utils import add_tokenizer_argument
 
 
-DATASET_VERSION = 1
 STATUS_LOG_INTERVAL = 10
 WARMUP_TIMEOUT = 600
 FALLBACK_BLOCK_SIZE = 128
@@ -74,9 +72,9 @@ def path_default(env_name, setting):
 
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--input_len", type=int, required=True, help="Input tokens per request (required).")
+    parser.add_argument("--input_len", type=int, help="Input tokens per generated request.")
     parser.add_argument("--output_len", type=int, help="Output tokens per request. Required for online tests.")
-    parser.add_argument("--data_num", type=int, required=True, help="Total questions per round (required).")
+    parser.add_argument("--data_num", type=int, help="Requests per round (required for generated performance data).")
     parser.add_argument("--seed", type=int, default=1, help="Sampling and request seed (default: %(default)s).")
     parser.add_argument("--concurrency", type=int, help="Maximum concurrent requests. Required for online tests.")
     parser.add_argument("--workers", type=int, default=0,
@@ -85,15 +83,15 @@ def parse_args():
                         help="Use AISBench single-process debug mode (default: %(default)s).")
     parser.add_argument("--request_rate", type=float, default=0,
                         help="Requests per second. 0 uses the concurrency limit (default: %(default)s).")
-    parser.add_argument("--dataset_type", choices=("normal", "prefix_cache"), default="normal",
+    parser.add_argument("--dataset_type", choices=("normal", "prefix_cache", "identical"), default="normal",
                         help="Use prefix_cache with a positive --repeat_rate to share prefixes (default: %(default)s).")
-    parser.add_argument("--repeat_rate", default="0",
-                        help="Target shared fraction, e.g. 0.75 or 75%%, rounded down to KV blocks (default: %(default)s).")
+    parser.add_argument("--repeat_rate",
+                        help="Target shared fraction, e.g. 0.75 or 75%%, rounded down to KV blocks (default: 0).")
     parser.add_argument("--prefix_num", type=int, default=1,
                         help="Number of shared prefix groups (default: %(default)s).")
     parser.add_argument("--prefix_test", action=argparse.BooleanOptionalAction, default=False,
-                        help="Warm prefixes before round 1 and measure cache hits each round. "
-                             "Requires a positive --repeat_rate (default: %(default)s).")
+                        help="Warm prefixes before round 1. Prefix modes always collect metrics. "
+                             "Requires a positive --repeat_rate or --same_prompt (default: %(default)s).")
     parser.add_argument("--repeat", type=int, default=1,
                         help="Rounds reusing the dataset without clearing server caches (default: %(default)s).")
     parser.add_argument("--dp", type=int,
@@ -123,6 +121,7 @@ def parse_args():
                         help="Math question pool in JSONL format (default: %(default)s).")
     parser.add_argument("--prepare_only", action="store_true",
                         help="Only generate or reuse data offline (default: %(default)s).")
+    add_options(parser)
     args = parser.parse_args()
     if not args.prepare_only:
         if args.output_len is None or args.concurrency is None:
@@ -135,13 +134,12 @@ def parse_args():
                 parser.error("The service URL must use http:// or https:// with a valid host and port.")
         except ValueError as error:
             parser.error(f"Invalid service URL: {error}")
-    if args.output_dir is None or args.pool is None:
-        parser.error("Set OUTPUT_DIR and POOL_PATH in config.py, or pass --output_dir and --pool.")
     if args.performance_test not in PERFORMANCE_CALCULATORS:
         parser.error('DEFAULT_PERFORMANCE_TEST in config.py must be "stable_stage" or "default_perf"')
     try:
-        ratio = Fraction(args.repeat_rate.removesuffix("%"))
-        args.ratio = ratio / 100 if args.repeat_rate.endswith("%") else ratio
+        rate = "0" if args.repeat_rate is None else args.repeat_rate
+        ratio = Fraction(rate.removesuffix("%"))
+        args.ratio = ratio / 100 if rate.endswith("%") else ratio
     except (ValueError, ZeroDivisionError):
         parser.error("--repeat_rate must be a fraction in [0, 1] or a percentage in [0%, 100%]")
     if not 0 <= args.ratio <= 1:
@@ -158,8 +156,9 @@ def parse_args():
         parser.error("--debug runs a single process and cannot be used with --workers greater than 1")
     if args.prefix_warmup_mode not in ("gateway", "direct"):
         parser.error('PREFIX_WARMUP_MODE must be "gateway" or "direct"')
-    if args.prefix_num > args.data_num:
-        parser.error("--prefix_num must not exceed --data_num")
+    validate_options(parser, args)
+    if args.output_dir is None or (args.pool is None and not args.dataset):
+        parser.error("Set OUTPUT_DIR and POOL_PATH in config.py, or pass --output_dir and --pool.")
     if args.dataset_type == "normal" and (args.ratio or args.prefix_test or args.prefix_num != 1):
         parser.error("Prefix options require --dataset_type prefix_cache")
     if args.prefix_test and not args.ratio:
@@ -246,18 +245,25 @@ def warmup_plan(args, base_url, endpoints, metrics):
     return plan
 
 
-def warm_prefixes(base_url, model, warmups, ranks, *, prefill=False):
-    path = "/v1/completions"
+def warm_prefixes(base_url, model, warmups, ranks, *, prefill=False, enable_think=False):
+    chat = isinstance(warmups[0], str)
+    path = "/v1/chat/completions" if chat else "/v1/completions"
     target = f"{base_url}{path}"
     route = "with gateway routing" if ranks == [None] else f"on DP ranks {ranks}"
     print(f"Warming {len(warmups)} prefixes at {target} {route}", flush=True)
     for rank in ranks:
         for index, tokens in enumerate(warmups, 1):
-            label = f"Prefix warmup {index}/{len(warmups)} at {target} ({len(tokens)} input tokens)"
+            unit = "characters" if chat else "tokens"
+            label = f"Prefix warmup {index}/{len(warmups)} at {target} ({len(tokens)} input {unit})"
             if rank is not None:
                 label += f", DP rank {rank}"
-            body = dict(model=model, prompt=tokens, max_tokens=1, min_tokens=1, ignore_eos=True,
-                        temperature=0, add_special_tokens=False, stream=False)
+            body = dict(model=model, max_tokens=1, min_tokens=1, ignore_eos=True, temperature=0, stream=False)
+            if chat:
+                body["messages"] = [dict(role="user", content=tokens)]
+                if enable_think:
+                    body["chat_template_kwargs"] = dict(enable_thinking=True)
+            else:
+                body.update(prompt=tokens, add_special_tokens=False)
             start = monotonic()
             try:
                 result = json.loads(request(base_url, path, body, rank=rank, timeout=WARMUP_TIMEOUT,
@@ -271,186 +277,43 @@ def warm_prefixes(base_url, model, warmups, ranks, *, prefill=False):
                 ) from error
             usage = result.get("usage") if isinstance(result, dict) else None
             actual = usage.get("prompt_tokens") if isinstance(usage, dict) else None
-            if actual != len(tokens):
+            if not isinstance(actual, int) or actual < 1 or (not chat and actual != len(tokens)):
                 raise ValueError(f"{label} returned usage.prompt_tokens={actual}")
             print(f"{label} completed in {monotonic() - start:.1f}s", flush=True)
 
 
-def run_warmups(base_url, model, warmups, plan):
+def run_warmups(base_url, model, warmups, plan, enable_think=False):
+    if not warmups:
+        raise ValueError("No shared prefix available for warmup")
     # Keep requests serial within each Prefill service, with parallelism only across services.
     def warm_service(item):
         target, ranks = item
-        warm_prefixes(target, model, warmups, ranks, prefill=target != base_url)
+        warm_prefixes(target, model, warmups, ranks, prefill=target != base_url, enable_think=enable_think)
 
     with ThreadPoolExecutor(max_workers=min(8, len(plan))) as executor:
         list(executor.map(warm_service, plan))
 
 
-def mix_sources(rows, rng):
-    groups = defaultdict(list)
-    for row in rows:
-        groups[row["source"]].append(row)
-    sources = sorted(groups)
-    rng.shuffle(sources)
-    for group in groups.values():
-        rng.shuffle(group)
-    active = deque(groups[source] for source in sources)
-    while active:
-        group = active.popleft()
-        yield group.pop()
-        if group:
-            active.append(group)
-
-
-def build_dataset(folder, params, tokenizer_file, pool):
-    from tokenizers import Tokenizer
-
-    tokenizer = Tokenizer.from_file(str(tokenizer_file))
-    tokenizer.no_padding()
-    tokenizer.no_truncation()
-    with pool.open(encoding="utf-8") as source:
-        rows = [json.loads(line) for line in source if line.strip()]
-    rng = random.Random(params["seed"])
-    input_len = params["input_len"]
-    block_size = params["block_size"]
-    count = params["data_num"]
-    prefix_num = params["prefix_num"]
-    min_tail = min(128, max(1, input_len // 4))
-    ratio = Fraction(params["repeat_rate"])
-    prefix_len = min(int(input_len * ratio), input_len - min_tail) // block_size * block_size
-    if ratio and not prefix_len:
-        raise ValueError(f"Input leaves no full shared KV block of {block_size} tokens with this repeat rate")
-    if prefix_num > 1 and not prefix_len:
-        raise ValueError("Multiple prefixes require at least one shared KV block")
-
-    def encode(value):
-        return tokenizer.encode(value, add_special_tokens=False).ids
-
-    pad_token = encode("\n")[-1]
-    instruction = encode("Solve the following math problems. Show your step-by-step reasoning.\n\n")
-    # Keep the real final question intact and give each distinct question one request.
-    final_rows = []
-    final_ids = set()
-    tail_len = input_len - prefix_len
-    for row in mix_sources(rows, rng):
-        tokens = tuple(encode(f'\n\nQ: {row["question"]}\nA:'))
-        if len(tokens) <= min(tail_len, 128) and tokens not in final_ids:
-            final_rows.append((row, tokens))
-            final_ids.add(tokens)
-            if len(final_rows) == count:
-                break
-    if len(final_rows) != count:
-        raise ValueError(f"Only {len(final_rows)} distinct questions fit the {tail_len}-token suffix; requested {count}")
-    reserved = {row["question"] for row, _ in final_rows}
-    exemplars = [row for row in rows if row["question"] not in reserved]
-
-    @lru_cache(maxsize=8192)
-    def exemplar_tokens(question, answer):
-        return encode(f"Q: {question}\nA: {answer}\n\n")
-
-    def context(length, start=()):
-        if length <= 0:
-            return []
-        tokens = list(start[:length])
-        skipped = 0
-        for row in mix_sources(exemplars, rng):
-            remaining = length - len(tokens)
-            if remaining <= 8 or skipped == 96:
-                break
-            candidate = exemplar_tokens(row["question"], row["answer"])
-            if 0 < len(candidate) <= remaining:
-                tokens.extend(candidate)
-                skipped = 0
-            else:
-                skipped += 1
-        tokens.extend([pad_token] * (length - len(tokens)))
-        return tokens
-
-    prefixes = [context(prefix_len, instruction) for _ in range(prefix_num)]
-    if prefix_len and len({tuple(prefix) for prefix in prefixes}) != prefix_num:
-        raise ValueError("Could not construct distinct shared prefixes at this length")
-    warmups = [prefix + [pad_token] for prefix in prefixes] if prefix_len else []
-    with (folder / "dataset.jsonl").open("w", encoding="utf-8") as dest:
-        for index, (row, question) in enumerate(final_rows):
-            group = index % prefix_num
-            remaining = tail_len - len(question)
-            if ratio == 1:
-                tail_context = [pad_token] * remaining
-            else:
-                tail_context = context(remaining, () if prefix_len else instruction)
-            prompt = prefixes[group] + tail_context + list(question)
-            record = {
-                "question": json.dumps(prompt, separators=(",", ":")),
-                "answer": "",
-                "final_question": row["question"],
-                "source": row["source"],
-                "prefix_group": group,
-            }
-            dest.write(json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n")
-    (folder / "warmup.json").write_text(json.dumps(warmups, separators=(",", ":")), encoding="utf-8")
-    manifest = dict(params, prefix_tokens=prefix_len, distinct_final_questions=count)
-    (folder / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-    return manifest
-
-
-def get_dataset(root, args, block_size, tokenizer_file):
-    def sha256(file):
-        digest = hashlib.sha256()
-        with file.open("rb") as source:
-            for chunk in iter(lambda: source.read(1 << 20), b""):
-                digest.update(chunk)
-        return digest.hexdigest()
-
-    pool = args.pool.expanduser().resolve()
-    if not pool.is_file():
-        raise ValueError(f"Question pool missing at {pool}. Run download_datasets.py or set POOL_PATH in config.py.")
-    params = {
-        "version": DATASET_VERSION,
-        "pool_sha256": sha256(pool),
-        "tokenizer_sha256": sha256(tokenizer_file),
-        "input_len": args.input_len,
-        "data_num": args.data_num,
-        "seed": args.seed,
-        "block_size": block_size,
-        "prefix_num": args.prefix_num,
-        "repeat_rate": str(args.ratio),
-    }
-    key = hashlib.sha256(json.dumps(params, sort_keys=True).encode()).hexdigest()[:20]
-    root.mkdir(parents=True, exist_ok=True)
-    destination = root / key
-    if not (destination / "manifest.json").is_file():
-        stage = Path(tempfile.mkdtemp(prefix=f".{key}-", dir=root))
-        try:
-            build_dataset(stage, params, tokenizer_file, pool)
-            stage.chmod(0o755)
-            try:
-                stage.rename(destination)
-            except OSError:
-                if not (destination / "manifest.json").is_file():
-                    raise
-        finally:
-            if stage.exists():
-                shutil.rmtree(stage)
-    manifest = json.loads((destination / "manifest.json").read_text(encoding="utf-8"))
-    print(f"Dataset: {destination / 'dataset.jsonl'}", flush=True)
-    print(
-        f"{manifest['data_num']} distinct questions, {manifest['input_len']} tokens each, "
-        f"{manifest['prefix_tokens']} shared tokens per prefix, KV block size {block_size}",
-        flush=True,
-    )
-    return destination
-
-
 def write_config(path, dataset, base_url, model, tokenizer_dir, args):
     calculator = PERFORMANCE_CALCULATORS[args.performance_test]
+    if args.stable_stage:
+        calculator = "MathCombinedPerfMetricCalculator"
+    api = "MathChatAPI" if args.api_type == "chat" else "MathTokenAPI"
+    generation = dict(temperature=0, ignore_eos=True, min_tokens=args.output_len, seed=args.seed)
+    if args.test_accuracy:
+        generation = dict(temperature=0.6, top_p=0.95, seed=args.seed)
+    if args.api_type == "completion":
+        generation["add_special_tokens"] = False
+    if args.enable_think:
+        generation["chat_template_kwargs"] = dict(enable_thinking=True)
+    traffic = traffic_config(args)
+    traffic_line = f"    traffic_cfg={traffic!r},\n" if traffic else ""
     path.write_text(f"""\
-from aisbench_math_api import MathTokenAPI
+from aisbench_math_api import {api}
 from ais_bench.benchmark.datasets import CustomDataset
 from ais_bench.benchmark.openicl.icl_prompt_template import PromptTemplate
 from ais_bench.benchmark.openicl.icl_retriever import ZeroRetriever
 from ais_bench.benchmark.openicl.icl_inferencer import GenInferencer
-from aisbench_metrics import {calculator}
-from ais_bench.benchmark.summarizers import DefaultPerfSummarizer
 
 datasets = [dict(
     abbr='math_prompts',
@@ -466,25 +329,37 @@ datasets = [dict(
 )]
 models = [dict(
     attr='service',
-    type=MathTokenAPI,
+    type={api},
     abbr='vllm-math',
     path={str(tokenizer_dir)!r},
     url={base_url!r},
     model={model!r},
-    stream=True,
+    stream={args.test_type == 'stream'!r},
     request_rate={args.request_rate!r},
-    batch_size={args.concurrency},
+{traffic_line}    batch_size={args.concurrency},
     max_out_len={args.output_len},
-    generation_kwargs=dict(temperature=0, ignore_eos=True, min_tokens={args.output_len},
-                           add_special_tokens=False, seed={args.seed}),
+    generation_kwargs={generation!r},
 )]
+""" + report_config(args.test_accuracy, calculator), encoding="utf-8")
+
+
+def report_config(accuracy, calculator):
+    if accuracy:
+        return """
+from ais_bench.benchmark.datasets import Gsm8kEvaluator, gsm8k_postprocess
+datasets[0]['eval_cfg'] = dict(evaluator=dict(type=Gsm8kEvaluator), pred_role='BOT',
+                              pred_postprocessor=dict(type=gsm8k_postprocess))
+"""
+    return f"""
+from aisbench_metrics import {calculator}
+from ais_bench.benchmark.summarizers import DefaultPerfSummarizer
 summarizer = dict(
     attr='performance',
     type=DefaultPerfSummarizer,
     calculator=dict(type={calculator},
                     stats_list=['Average', 'Min', 'Max', 'Median', 'P75', 'P90', 'P99']),
 )
-""", encoding="utf-8")
+"""
 
 
 def prefix_delta(before, after):
@@ -629,6 +504,7 @@ def main():
     if args.prefix_test and not args.prepare_only:
         plan = warmup_plan(args, base_url, endpoints, metrics)
     model = args.model
+    max_model_len = None
     tokenizer_path = args.tokenizer_path
     if not args.prepare_only and (not model or not tokenizer_path):
         served = json.loads(request(base_url, "/v1/models", timeout=10))["data"]
@@ -640,7 +516,9 @@ def main():
         if not tokenizer_path and (reported_root / "tokenizer.json").is_file():
             tokenizer_path = reported_root
         max_model_len = selected.get("max_model_len")
-        if max_model_len is not None and args.input_len + args.output_len > max_model_len:
+        if (max_model_len is not None and not args.dataset and not args.test_accuracy
+                and args.length_mean is None and args.length_min is None
+                and args.input_len + args.output_len > max_model_len):
             raise ValueError(f"Input plus output exceeds the server's max_model_len of {max_model_len}")
     if not tokenizer_path:
         raise ValueError("Set MODEL_PATH in config.py, AISBENCH_TOKENIZER_PATH or --tokenizer_path.")
@@ -654,6 +532,10 @@ def main():
     dataset = get_dataset(dataset_root, args, block_size, tokenizer_file)
     if args.prepare_only:
         return
+    if max_model_len is not None:
+        manifest = json.loads((dataset / "manifest.json").read_text(encoding="utf-8"))
+        if manifest.get("max_input_tokens", args.input_len) + args.output_len > max_model_len:
+            raise ValueError(f"Input plus output exceeds the server's max_model_len of {max_model_len}")
 
     output_root.mkdir(parents=True, exist_ok=True)
     run = Path(tempfile.mkdtemp(prefix=datetime.now().strftime("%Y%m%d-%H%M%S-"), dir=output_root))
@@ -664,27 +546,33 @@ def main():
     write_config(run_config, dataset / "dataset.jsonl", base_url, model, tokenizer_file.parent, args)
     print(f"Results: {run}", flush=True)
     print(f"Logs: {log_root}", flush=True)
-    print(f"Performance report: {args.performance_test}", flush=True)
-    if args.prefix_test:
+    report = "default_perf + stable_stage" if args.stable_stage else args.performance_test
+    print("GSM8K accuracy" if args.test_accuracy else f"Performance report: {report}", flush=True)
+    collect = args.dataset_type == "prefix_cache"
+    if collect:
         print(f"Prefix metrics endpoints: {', '.join(endpoints)}", flush=True)
+    if args.prefix_test:
         warmups = json.loads((dataset / "warmup.json").read_text(encoding="utf-8"))
         print(f"Warmup mode: {args.prefix_warmup_mode}, targets: {plan}", flush=True)
-        run_warmups(base_url, model, warmups, plan)
+        run_warmups(base_url, model, warmups, plan, args.enable_think)
     for repeat in range(1, args.repeat + 1):
         result_dir = run / f"round-{repeat}"
         result_dir.mkdir()
         log_dir = log_root / result_dir.name
         log_dir.mkdir(exist_ok=True)
-        before = read_prefix_metrics(base_url, endpoints) if args.prefix_test else {}
-        command = [*command_prefix, str(run_config), "--mode", "perf", "--work-dir", str(result_dir),
-                   "--num-warmups", "0"]
+        before = read_prefix_metrics(base_url, endpoints) if collect else {}
+        command = [*command_prefix, str(run_config), "--work-dir", str(result_dir)]
+        command.extend(["--dump-eval-details"] if args.test_accuracy else ["--mode", "perf"])
+        if args.skip_warmup:
+            command.extend(["--num-warmups", "0"])
         if args.debug:
             command.append("--debug")
         env["AISBENCH_AUTO_WORKERS"] = str(args.workers if not args.debug else 0)
         env["AISBENCH_AUTO_SUMMARY"] = str(result_dir / "concurrency.json")
         with (log_dir / "aisbench.log").open("w", encoding="utf-8") as log:
             workers = 1 if args.debug else args.workers or "auto"
-            settings = f"Target concurrency: {args.concurrency}, workers: {workers}, debug: {args.debug}"
+            settings = (f"Target concurrency: {args.concurrency}, workers: {workers}, debug: {args.debug}, "
+                        f"request_rate: {args.request_rate}, traffic_cfg: {traffic_config(args)}")
             print(settings, flush=True)
             print(settings, file=log, flush=True)
             with subprocess.Popen(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -692,9 +580,11 @@ def main():
                 lines = child.stdout if args.debug else monitor_output(child.stdout, result_dir)
                 relay_aisbench_output(lines, log)
                 returncode = child.wait()
-            if args.prefix_test:
+            if collect:
                 save_prefix_metrics(result_dir, before, read_prefix_metrics(base_url, endpoints), log)
-            finish_round(result_dir, args, log, returncode)
+            if not args.test_accuracy:
+                finish_round(result_dir, args, log, returncode)
+                save_throughput(result_dir, args.npu_num, log)
             if returncode:
                 raise RuntimeError(f"AISBench exited with code {returncode}. See {log.name}")
 

@@ -4,7 +4,7 @@ import json
 import os
 import sys
 
-from ais_bench.benchmark.models import VLLMCustomAPI
+from ais_bench.benchmark.models import VLLMCustomAPI, VLLMCustomAPIChat
 from ais_bench.benchmark.registry import MODELS
 
 
@@ -24,14 +24,21 @@ def configure_api_workers(workers):
         module.WORKERS_NUM = workers
 
 
-@MODELS.register_module()
-class MathTokenAPI(VLLMCustomAPI):
+class _RuntimeSettings:
     def __init__(self, *args, **kwargs):
         configure_api_workers(int(os.environ.get("AISBENCH_AUTO_WORKERS", "0")))
         if key := os.environ.get("AISBENCH_API_KEY"):
             kwargs["api_key"] = key
         super().__init__(*args, **kwargs)
 
+
+@MODELS.register_module()
+class MathChatAPI(_RuntimeSettings, VLLMCustomAPIChat):
+    """Send the dataset text as the user message via AISBench's chat client."""
+
+
+@MODELS.register_module()
+class MathTokenAPI(_RuntimeSettings, VLLMCustomAPI):
     async def get_request_body(self, input_data, max_out_len, output, **kwargs):
         body = await super().get_request_body(input_data, max_out_len, output, **kwargs)
         body["prompt"] = json.loads(input_data)

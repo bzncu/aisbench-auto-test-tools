@@ -57,7 +57,8 @@ def test_worker_override_is_scoped_to_api_task(monkeypatch, name):
 
     registry = SimpleNamespace(register_module=lambda: lambda cls: cls)
     monkeypatch.setitem(sys.modules, "ais_bench.benchmark.registry", SimpleNamespace(MODELS=registry))
-    monkeypatch.setitem(sys.modules, "ais_bench.benchmark.models", SimpleNamespace(VLLMCustomAPI=Model))
+    monkeypatch.setitem(sys.modules, "ais_bench.benchmark.models",
+                        SimpleNamespace(VLLMCustomAPI=Model, VLLMCustomAPIChat=Model))
     monkeypatch.delitem(sys.modules, "aisbench_math_api", raising=False)
     monkeypatch.delenv("AISBENCH_API_KEY", raising=False)
     from aisbench_math_api import MathTokenAPI
